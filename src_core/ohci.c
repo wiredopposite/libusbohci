@@ -51,6 +51,8 @@ typedef struct ohci_t
 } OHCI_T;
 
 static OHCI_T  _ohci_hc[OHCI_HC_CNT];
+/* ISO frames completed and not sent, for the summary in td_done */
+static uint32_t  iso_frames, iso_missed;
 
 #define OHCI_OF(hc)     ((OHCI_T *)(hc))
 #define UTR_OHCI(utr)   OHCI_OF((utr)->udev->hc_driver)
@@ -741,6 +743,57 @@ static int ohci_int_xfer(UTR_T *utr)
     return 0;
 }
 
+static void iso_set_psw(TD_T *td, int frame, uint16_t psw)
+{
+    uint32_t  shift = (frame & 1) * 16;
+
+    td->PSW[frame >> 1] = (td->PSW[frame >> 1] & ~(0xFFFFu << shift)) | ((uint32_t)psw << shift);
+}
+
+static uint16_t iso_get_psw(TD_T *td, int frame)
+{
+    return (uint16_t)(td->PSW[frame >> 1] >> ((frame & 1) * 16));
+}
+
+/*
+ *  A UTR's frames go in one TD when its buffers follow each other within two
+ *  pages, OHCI takes each frame's length from the next one's offset. With no
+ *  data at all they point past the start of a page, a last frame of length 0
+ *  needs an offset above 0.
+ */
+static int iso_fill_one_td(UTR_T *utr, TD_T *td)
+{
+    uint32_t  start = (uint32_t)utr->iso_buff[0];
+    uint32_t  end = start;
+    uint32_t  page0, offset;
+    int       i;
+
+    for (i = 0; i < IF_PER_UTR; i++)
+    {
+        if ((uint32_t)utr->iso_buff[i] != end)
+            return 0;
+        end += utr->iso_xlen[i];
+    }
+
+    if ((end == start) && ((start & 0xFFF) == 0))
+        end = ++start;
+
+    page0 = start & ~0xFFF;
+    if (end - page0 >= 0x2000)
+        return 0;
+
+    td->CBP = (uint32_t)virt_to_dma((void *)page0);
+    td->BE = (uint32_t)virt_to_dma((void *)(end - 1));
+
+    offset = start - page0;
+    for (i = 0; i < IF_PER_UTR; i++)
+    {
+        iso_set_psw(td, i, 0xE000 | offset);
+        offset += utr->iso_xlen[i];
+    }
+    return 1;
+}
+
 static int ohci_iso_xfer(UTR_T *utr)
 {
     OHCI_T     *oh = UTR_OHCI(utr);
@@ -752,6 +805,7 @@ static int ohci_iso_xfer(UTR_T *utr)
     uint32_t   info;
     uint32_t   buff_addr;
     int8_t     bIsNewED = 0;
+    int        one_td = 0;
 
     ied = get_int_tree_head_node(oh, ep->bInterval);  /* get head node of this interval       */
 
@@ -777,14 +831,12 @@ static int ohci_iso_xfer(UTR_T *utr)
         ed->HeadP = 0;
         ed->bInterval = ep->bInterval;
     }
-    else
-
-        ep->hw_pipe = (void *)ed;
 
     /*------------------------------------------------------------------------------------*/
     /*  Prepare TDs                                                                       */
     /*------------------------------------------------------------------------------------*/
-    if (utr->bIsoNewSched)                   /* Is the starting of isochronous streaming?  */
+    /* Starting, or fallen behind the controller, frames already gone would never go */
+    if (utr->bIsoNewSched || ((int16_t)(ed->next_sf - oh->hcca->frame_no) <= 0))
         ed->next_sf = oh->hcca->frame_no + OHCI_ISO_DELAY;
 
     utr->td_cnt = 0;
@@ -794,9 +846,29 @@ static int ohci_iso_xfer(UTR_T *utr)
     td_list = NULL;
 
     for (i = 0; i < IF_PER_UTR; i++)
-    {
         utr->iso_status[i] = USBH_ERR_NOT_ACCESS1;
 
+    /* One TD only covers frames in a row */
+    if (get_ohci_interval(ed->bInterval) == 1)
+    {
+        td = alloc_ohci_TD(utr);
+        if (td == NULL)
+            goto mem_out;
+        if (iso_fill_one_td(utr, td))
+        {
+            td->Info = (TD_CC | TD_TYPE_ISO) | ((uint32_t)(IF_PER_UTR - 1) << 24) | ed->next_sf;
+            ed->next_sf += IF_PER_UTR;
+            td->ed = ed;
+            utr->td_cnt = 1;
+            td_list = last_td = td;
+            one_td = 1;
+        }
+        else
+            free_ohci_TD(td);
+    }
+
+    for (i = 0; !one_td && (i < IF_PER_UTR); i++)
+    {
         td = alloc_ohci_TD(utr);            /* allocate a TD                              */
         if (td == NULL)
             goto mem_out;
@@ -845,6 +917,8 @@ static int ohci_iso_xfer(UTR_T *utr)
         ied->NextED = (uint32_t)virt_to_dma(ed);
     }
 
+    ep->hw_pipe = (void *)ed;
+
     ED_debug("Link ISO ED 0x%x: 0x%x 0x%x 0x%x 0x%x\n", (int)ed, ed->Info, ed->TailP, ed->HeadP, ed->NextED);
     oh->regs->HcControl |= USBH_HcControl_PLE_Msk | USBH_HcControl_IE_Msk;  /* enable periodic list and isochronous transfer  */
 
@@ -857,7 +931,8 @@ mem_out:
         td_list = dma_to_virt((TD_T *)td_list->NextTD);
         free_ohci_TD(td);
     }
-    free_ohci_ED(ed);
+    if (bIsNewED)
+        free_ohci_ED(ed);
     return USBH_ERR_MEMORY_OUT;
 }
 
@@ -1028,31 +1103,46 @@ static void td_done(TD_T *td)
     /* ISO ... drivers see per-TD length/status */
     if ((info & TD_TYPE_Msk) == TD_TYPE_ISO)
     {
-        uint16_t    sf;
-        int         idx;
+        uint16_t    sf, psw;
+        int         first, frames, f, idx, missed = 0;
 
         sf = info & 0xFFFF;
-        idx = ((sf + 0x10000 - utr->iso_sf) & 0xFFFF) / get_ohci_interval(td->ed->bInterval);
-        if (idx >= IF_PER_UTR)
+        frames = ((info >> 24) & 0x7) + 1;
+        first = ((sf + 0x10000 - utr->iso_sf) & 0xFFFF) / get_ohci_interval(td->ed->bInterval);
+        if (first + frames > IF_PER_UTR)
         {
             USB_error("ISO invalid index!! %d, %d\n", sf, utr->iso_sf);
             goto td_out;
         }
 
-        cc = (td->PSW[0] >> 12) & 0xF;
-        if (cc == 0xF)                      /* this frame was not transferred             */
+        for (f = 0; f < frames; f++)
         {
-            USB_debug("ISO F %d N/A!\n", sf);
-            utr->iso_status[idx] = USBH_ERR_SCH_OVERRUN;
-            goto td_out;
+            idx = first + f;
+            psw = iso_get_psw(td, f);
+            cc = (psw >> 12) & 0xF;
+            if ((cc >> 1) == 7)             /* this frame was not transferred             */
+            {
+                missed++;
+                utr->iso_status[idx] = USBH_ERR_SCH_OVERRUN;
+                continue;
+            }
+            if ((cc != 0) && (cc != CC_DATA_UNDERRUN))
+            {
+                utr->iso_status[idx] = USBH_ERR_CC_NO_ERR - cc;
+                continue;
+            }
+            utr->iso_status[idx] = 0;
+            utr->iso_xlen[idx] = psw & 0x7FF;
         }
-        if ((cc != 0) && (cc != CC_DATA_UNDERRUN))
+        /* Never a line per transfer, printing that often makes them late */
+        iso_frames += frames;
+        iso_missed += missed;
+        if (iso_frames >= 1000)
         {
-            utr->iso_status[idx] = USBH_ERR_CC_NO_ERR - cc;
-            goto td_out;
+            if (iso_missed)
+                USB_debug("ISO: %d of %d frames not sent\n", iso_missed, iso_frames);
+            iso_frames = iso_missed = 0;
         }
-        utr->iso_status[idx] = 0;
-        utr->iso_xlen[idx] = td->PSW[0] & 0x7FF;
     }
     else
     {
